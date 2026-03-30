@@ -1,0 +1,27 @@
+---
+# Production namespace
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: streaming-prod
+  labels:
+    environment: prod
+    app.kubernetes.io/part-of: streaming-platform
+---
+# Staging namespace
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: streaming-staging
+  labels:
+    environment: staging
+    app.kubernetes.io/part-of: streaming-platform
+---
+# Dev namespace
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: streaming-dev
+  labels:
+    environment: dev
+    app.kubernetes.io/part-of: streaming-platform

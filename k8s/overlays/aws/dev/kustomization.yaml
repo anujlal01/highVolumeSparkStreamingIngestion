@@ -1,0 +1,199 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: streaming-dev
+
+resources:
+  - ../../base
+
+images:
+  - name: streaming-platform/fanout-consumer
+    newName: <AWS_ACCOUNT_ID>.dkr.ecr.<AWS_REGION>.amazonaws.com/streaming-platform/fanout-consumer
+    newTag: "latest"
+  - name: streaming-platform/fanin-consumer
+    newName: <AWS_ACCOUNT_ID>.dkr.ecr.<AWS_REGION>.amazonaws.com/streaming-platform/fanin-consumer
+    newTag: "latest"
+  - name: streaming-platform/deltawriter-consumer
+    newName: <AWS_ACCOUNT_ID>.dkr.ecr.<AWS_REGION>.amazonaws.com/streaming-platform/deltawriter-consumer
+    newTag: "latest"
+  - name: streaming-platform/additional-consumer
+    newName: <AWS_ACCOUNT_ID>.dkr.ecr.<AWS_REGION>.amazonaws.com/streaming-platform/additional-consumer
+    newTag: "latest"
+
+patches:
+  - target:
+      kind: ConfigMap
+      name: streaming-platform-config
+    patch: |-
+      apiVersion: v1
+      kind: ConfigMap
+      metadata:
+        name: streaming-platform-config
+      data:
+        CLUSTER_ID:           "dev-cluster-aws-1"
+        CLUSTER_CLOUD_TYPE:   "aws"
+        FANIN_KAFKA_TOPIC:    "fanin-dev-cluster-aws-1"
+        CHECKPOINT_BASE_PATH: "s3a://platform-ops-dev/checkpoints"
+        THROTTLE_ENABLED:     "false"
+        CONSUMER_PURPOSE:     "segmentation"
+
+  # Dev: single replica, minimal resources
+  - target:
+      kind: StatefulSet
+      name: fanout-consumer
+    patch: |-
+      apiVersion: apps/v1
+      kind: StatefulSet
+      metadata:
+        name: fanout-consumer
+      spec:
+        replicas: 1
+        template:
+          metadata:
+            annotations:
+              vault.hashicorp.com/role: "streaming-platform-aws-dev"
+          spec:
+            containers:
+              - name: fanout-consumer
+                resources:
+                  requests:
+                    cpu: "2"
+                    memory: "4Gi"
+                  limits:
+                    cpu: "4"
+                    memory: "8Gi"
+
+  - target:
+      kind: StatefulSet
+      name: fanin-consumer
+    patch: |-
+      apiVersion: apps/v1
+      kind: StatefulSet
+      metadata:
+        name: fanin-consumer
+      spec:
+        replicas: 1
+        template:
+          metadata:
+            annotations:
+              vault.hashicorp.com/role: "streaming-platform-aws-dev"
+          spec:
+            containers:
+              - name: fanin-consumer
+                resources:
+                  requests:
+                    cpu: "2"
+                    memory: "4Gi"
+                  limits:
+                    cpu: "4"
+                    memory: "8Gi"
+
+  - target:
+      kind: StatefulSet
+      name: deltawriter-consumer
+    patch: |-
+      apiVersion: apps/v1
+      kind: StatefulSet
+      metadata:
+        name: deltawriter-consumer
+      spec:
+        replicas: 1
+        template:
+          metadata:
+            annotations:
+              vault.hashicorp.com/role: "streaming-platform-aws-dev"
+          spec:
+            containers:
+              - name: deltawriter-consumer
+                resources:
+                  requests:
+                    cpu: "2"
+                    memory: "4Gi"
+                  limits:
+                    cpu: "4"
+                    memory: "8Gi"
+
+  - target:
+      kind: StatefulSet
+      name: additional-consumer
+    patch: |-
+      apiVersion: apps/v1
+      kind: StatefulSet
+      metadata:
+        name: additional-consumer
+      spec:
+        replicas: 1
+        template:
+          metadata:
+            annotations:
+              vault.hashicorp.com/role: "streaming-platform-aws-dev"
+          spec:
+            containers:
+              - name: additional-consumer
+                resources:
+                  requests:
+                    cpu: "2"
+                    memory: "4Gi"
+                  limits:
+                    cpu: "4"
+                    memory: "8Gi"
+
+  # Dev: disable HPA — fixed at 1 replica
+  - target:
+      kind: HorizontalPodAutoscaler
+      name: fanout-consumer-hpa
+    patch: |-
+      apiVersion: autoscaling/v2
+      kind: HorizontalPodAutoscaler
+      metadata:
+        name: fanout-consumer-hpa
+      spec:
+        minReplicas: 1
+        maxReplicas: 1
+
+  - target:
+      kind: HorizontalPodAutoscaler
+      name: fanin-consumer-hpa
+    patch: |-
+      apiVersion: autoscaling/v2
+      kind: HorizontalPodAutoscaler
+      metadata:
+        name: fanin-consumer-hpa
+      spec:
+        minReplicas: 1
+        maxReplicas: 1
+
+  - target:
+      kind: HorizontalPodAutoscaler
+      name: deltawriter-consumer-hpa
+    patch: |-
+      apiVersion: autoscaling/v2
+      kind: HorizontalPodAutoscaler
+      metadata:
+        name: deltawriter-consumer-hpa
+      spec:
+        minReplicas: 1
+        maxReplicas: 1
+
+  - target:
+      kind: HorizontalPodAutoscaler
+      name: additional-consumer-hpa
+    patch: |-
+      apiVersion: autoscaling/v2
+      kind: HorizontalPodAutoscaler
+      metadata:
+        name: additional-consumer-hpa
+      spec:
+        minReplicas: 1
+        maxReplicas: 1
+
+  - target:
+      kind: ServiceAccount
+      name: streaming-platform-sa
+    patch: |-
+      apiVersion: v1
+      kind: ServiceAccount
+      metadata:
+        name: streaming-platform-sa
+        annotations:
+          eks.amazonaws.com/role-arn: arn:aws:iam::<AWS_ACCOUNT_ID>:role/streaming-platform-dev-role

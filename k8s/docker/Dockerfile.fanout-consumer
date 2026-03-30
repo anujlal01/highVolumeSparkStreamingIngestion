@@ -1,0 +1,48 @@
+# fanoutConsumer — Fan-Out and Observability
+# Multi-stage build: builder compiles the Maven project, runtime is lean JRE only.
+# Built on Amazon Corretto 17 (LTS, production-hardened JDK).
+
+# ── Stage 1: Build ────────────────────────────────────────────────────────────
+FROM amazoncorretto:17-al2023-jdk AS builder
+
+WORKDIR /build
+
+# Cache Maven dependencies first (layer cache)
+COPY pom.xml .
+COPY common/pom.xml common/
+COPY job1-fanout/pom.xml fanout-consumer/
+
+RUN --mount=type=cache,target=/root/.m2 \
+    mvn dependency:go-offline -pl common,fanout-consumer -am -q
+
+# Copy source and build
+COPY common/ common/
+COPY job1-fanout/ fanout-consumer/
+
+RUN --mount=type=cache,target=/root/.m2 \
+    mvn clean package -pl fanout-consumer -am -DskipTests -q
+
+# ── Stage 2: Runtime ──────────────────────────────────────────────────────────
+FROM amazoncorretto:17-al2023-jre
+
+# Security: run as non-root
+RUN groupadd --gid 1000 streaming && \
+    useradd --uid 1000 --gid 1000 --no-create-home --shell /bin/false streaming
+
+WORKDIR /app
+
+# Spark config for local[*] mode
+RUN mkdir -p /opt/spark/conf /opt/spark/logs
+COPY docker/log4j2.properties /opt/spark/conf/log4j2.properties
+
+# Copy shaded JAR from builder
+COPY --from=builder /build/fanout-consumer/target/fanout-consumer-*.jar /app/fanout-consumer.jar
+
+RUN chown -R streaming:streaming /app /opt/spark
+
+USER streaming
+
+# JVM options are passed via command in StatefulSet manifest
+# to allow per-environment tuning without rebuilding the image.
+ENTRYPOINT ["java"]
+CMD ["-cp", "/app/fanout-consumer.jar", "com.platform.streaming.job1.FanOutJob"]

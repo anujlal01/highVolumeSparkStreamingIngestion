@@ -1,0 +1,38 @@
+---
+# Non-sensitive platform configuration.
+# Sensitive values (tokens, keys, URLs with credentials) are injected
+# by HashiCorp Vault Agent Injector — not stored here.
+# Cloud-specific and environment-specific values are set in Kustomize overlays.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: streaming-platform-config
+  namespace: streaming-prod
+  labels:
+    app.kubernetes.io/part-of: streaming-platform
+data:
+  # ── Kafka topics ──────────────────────────────────────────────────────────
+  RAW_KAFKA_TOPIC:          "platform-raw-events"
+  NON_PROD_FANOUT_TOPIC:    "platform-nonprod-events"
+  FANIN_KAFKA_TOPIC:        "fanin-prod-cluster-1"   # Overridden per env in overlay
+
+  # ── Cluster identity — overridden per env in overlay ─────────────────────
+  CLUSTER_ID:               "prod-cluster-1"
+  CLUSTER_CLOUD_TYPE:       "aws"                    # aws | azure | gcp
+
+  # ── Storage — overridden per cloud in overlay ─────────────────────────────
+  CHECKPOINT_BASE_PATH:     "s3a://platform-ops/checkpoints"
+
+  # ── Streaming ─────────────────────────────────────────────────────────────
+  TRIGGER_INTERVAL_SECONDS:          "30"
+  DEFAULT_SANDBOX_CAPACITY_PER_SEC:  "5000"
+
+  # ── Throttle — disabled for non-prod in overlay ───────────────────────────
+  THROTTLE_ENABLED: "true"
+
+  # ── Spark ─────────────────────────────────────────────────────────────────
+  SPARK_MASTER:          "local[*]"
+  SPARK_DRIVER_MEMORY:   "24g"
+
+  # ── Consumer purpose — used by additionalConsumer to name its consumer group
+  CONSUMER_PURPOSE: "additional-consumer"

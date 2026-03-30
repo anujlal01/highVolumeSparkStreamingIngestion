@@ -1,0 +1,303 @@
+---
+# fanoutConsumer — Fan-Out and Observability
+#
+# Reads from the raw Kafka topic. For each event:
+#   - Counts incoming events per org+sandbox → Redis + Prometheus
+#   - Detects capacity breaches → Redis capacity state + Splunk
+#   - Routes production events → per-org Kafka topics (fan-out)
+#   - Routes non-production events → shared platform-nonprod-events topic
+#
+# Scaling:
+#   Each pod handles an equal share of the 48 raw topic partitions.
+#   Pod ordinal is appended to CLUSTER_ID and CHECKPOINT_BASE_PATH
+#   to guarantee each pod has a unique consumer group and checkpoint.
+#   Max pods = Kafka partition count (48).
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: fanout-consumer
+  namespace: streaming-prod
+  labels:
+    app: fanout-consumer
+    app.kubernetes.io/name: fanout-consumer
+    app.kubernetes.io/part-of: streaming-platform
+    app.kubernetes.io/component: fanout
+spec:
+  serviceName: fanout-consumer-headless
+  replicas: 3
+  podManagementPolicy: Parallel
+  selector:
+    matchLabels:
+      app: fanout-consumer
+  template:
+    metadata:
+      labels:
+        app: fanout-consumer
+        app.kubernetes.io/name: fanout-consumer
+        app.kubernetes.io/part-of: streaming-platform
+      annotations:
+        # ── Vault Agent Injector ─────────────────────────────────────────────
+        vault.hashicorp.com/agent-inject: "true"
+        vault.hashicorp.com/role: "streaming-platform"
+        vault.hashicorp.com/agent-inject-secret-platform-secrets: "secret/streaming-platform/platform-master-token"
+        vault.hashicorp.com/agent-inject-template-platform-secrets: |
+          {{- with secret "secret/streaming-platform/redis-url" -}}
+          export REDIS_URL="{{ .Data.data.url }}"
+          {{- end }}
+          {{- with secret "secret/streaming-platform/kafka-credentials" -}}
+          export KAFKA_BOOTSTRAP_SERVERS="{{ .Data.data.bootstrap_servers }}"
+          {{- end }}
+          {{- with secret "secret/streaming-platform/prometheus-url" -}}
+          export PROMETHEUS_PUSHGATEWAY_URL="{{ .Data.data.url }}"
+          {{- end }}
+          {{- with secret "secret/streaming-platform/config-service-urls" -}}
+          export CONFIG_SERVICE_A_BASE_URL="{{ .Data.data.service_a_url }}"
+          export CONFIG_SERVICE_B_BASE_URL="{{ .Data.data.service_b_url }}"
+          {{- end }}
+        vault.hashicorp.com/agent-inject-file-platform-secrets: "platform-secrets.env"
+        vault.hashicorp.com/agent-pre-populate-only: "false"
+        vault.hashicorp.com/agent-run-as-user: "1000"
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8080"
+    spec:
+      serviceAccountName: streaming-platform-sa
+      terminationGracePeriodSeconds: 60
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        fsGroup: 1000
+
+      initContainers:
+        - name: wait-for-secrets
+          image: busybox:1.36
+          command:
+            - sh
+            - -c
+            - |
+              echo "Waiting for Vault secrets..."
+              until [ -f /vault/secrets/platform-secrets.env ]; do
+                sleep 2
+              done
+              echo "Secrets ready."
+          volumeMounts:
+            - name: vault-secrets
+              mountPath: /vault/secrets
+              readOnly: true
+
+      containers:
+        - name: fanout-consumer
+          image: streaming-platform/fanout-consumer:latest
+          imagePullPolicy: Always
+
+          command:
+            - /bin/bash
+            - -c
+            - |
+              # Source Vault-injected secrets
+              source /vault/secrets/platform-secrets.env
+
+              # Derive unique pod ordinal from StatefulSet pod name
+              # e.g. fanout-consumer-2 → POD_ORDINAL=2
+              POD_ORDINAL="${MY_POD_NAME##*-}"
+
+              # Unique consumer group per pod
+              export CLUSTER_ID="${CLUSTER_ID}-${POD_ORDINAL}"
+
+              # Unique checkpoint path per pod — never share checkpoints between pods
+              export CHECKPOINT_BASE_PATH="${CHECKPOINT_BASE_PATH}/pod-${POD_ORDINAL}"
+
+              echo "{\"event\":\"fanout_consumer_starting\",\"pod\":\"${MY_POD_NAME}\",\"ordinal\":\"${POD_ORDINAL}\",\"cluster_id\":\"${CLUSTER_ID}\"}"
+
+              exec java \
+                -Xms20g -Xmx28g \
+                -XX:+UseG1GC \
+                -XX:G1HeapRegionSize=32m \
+                -XX:MaxGCPauseMillis=200 \
+                -XX:+ExitOnOutOfMemoryError \
+                -XX:HeapDumpPath=/opt/spark/logs/heapdump.hprof \
+                -Dspark.master=local[*] \
+                -Dlog4j2.configurationFile=/opt/spark/conf/log4j2.properties \
+                -cp /app/fanout-consumer.jar \
+                com.platform.streaming.job1.FanOutJob
+
+          env:
+            # ── Downward API — pod identity ──────────────────────────────────
+            - name: MY_POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: MY_POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: MY_NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+
+            # ── Non-sensitive config from ConfigMap ──────────────────────────
+            - name: CLUSTER_ID
+              valueFrom:
+                configMapKeyRef:
+                  name: streaming-platform-config
+                  key: CLUSTER_ID
+            - name: CLUSTER_CLOUD_TYPE
+              valueFrom:
+                configMapKeyRef:
+                  name: streaming-platform-config
+                  key: CLUSTER_CLOUD_TYPE
+            - name: RAW_KAFKA_TOPIC
+              valueFrom:
+                configMapKeyRef:
+                  name: streaming-platform-config
+                  key: RAW_KAFKA_TOPIC
+            - name: NON_PROD_FANOUT_TOPIC
+              valueFrom:
+                configMapKeyRef:
+                  name: streaming-platform-config
+                  key: NON_PROD_FANOUT_TOPIC
+            - name: TRIGGER_INTERVAL_SECONDS
+              valueFrom:
+                configMapKeyRef:
+                  name: streaming-platform-config
+                  key: TRIGGER_INTERVAL_SECONDS
+            - name: DEFAULT_SANDBOX_CAPACITY_PER_SEC
+              valueFrom:
+                configMapKeyRef:
+                  name: streaming-platform-config
+                  key: DEFAULT_SANDBOX_CAPACITY_PER_SEC
+            - name: CHECKPOINT_BASE_PATH
+              valueFrom:
+                configMapKeyRef:
+                  name: streaming-platform-config
+                  key: CHECKPOINT_BASE_PATH
+            - name: THROTTLE_ENABLED
+              valueFrom:
+                configMapKeyRef:
+                  name: streaming-platform-config
+                  key: THROTTLE_ENABLED
+
+          resources:
+            requests:
+              cpu: "14"
+              memory: "30Gi"
+            limits:
+              cpu: "16"
+              memory: "32Gi"
+
+          livenessProbe:
+            exec:
+              command: ["/bin/sh", "-c", "pgrep -f FanOutJob"]
+            initialDelaySeconds: 60
+            periodSeconds: 30
+            timeoutSeconds: 10
+            failureThreshold: 3
+
+          readinessProbe:
+            exec:
+              command: ["/bin/sh", "-c", "pgrep -f FanOutJob"]
+            initialDelaySeconds: 45
+            periodSeconds: 15
+            timeoutSeconds: 5
+            failureThreshold: 2
+
+          volumeMounts:
+            - name: vault-secrets
+              mountPath: /vault/secrets
+              readOnly: true
+            - name: spark-logs
+              mountPath: /opt/spark/logs
+
+      volumes:
+        - name: vault-secrets
+          emptyDir:
+            medium: Memory    # Secrets stay in memory — never written to disk
+        - name: spark-logs
+          emptyDir: {}
+
+      # Spread pods across nodes for fault tolerance
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector:
+                  matchLabels:
+                    app: fanout-consumer
+                topologyKey: kubernetes.io/hostname
+---
+# Headless Service — required by StatefulSet for stable pod DNS
+apiVersion: v1
+kind: Service
+metadata:
+  name: fanout-consumer-headless
+  namespace: streaming-prod
+  labels:
+    app: fanout-consumer
+    app.kubernetes.io/part-of: streaming-platform
+spec:
+  clusterIP: None
+  selector:
+    app: fanout-consumer
+  ports:
+    - name: metrics
+      port: 8080
+      protocol: TCP
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: fanout-consumer-hpa
+  namespace: streaming-prod
+  labels:
+    app: fanout-consumer
+    app.kubernetes.io/part-of: streaming-platform
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: StatefulSet
+    name: fanout-consumer
+  minReplicas: 2
+  maxReplicas: 48    # Hard ceiling = Kafka partition count
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70
+    - type: Resource
+      resource:
+        name: memory
+        target:
+          type: Utilization
+          averageUtilization: 75
+  behavior:
+    scaleUp:
+      stabilizationWindowSeconds: 120
+      policies:
+        - type: Pods
+          value: 2
+          periodSeconds: 60
+    scaleDown:
+      stabilizationWindowSeconds: 300
+      policies:
+        - type: Pods
+          value: 1
+          periodSeconds: 120
+---
+# PodDisruptionBudget — guarantees at least 1 pod stays alive during
+# voluntary disruptions (node drain, K8s upgrades).
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: fanout-consumer-pdb
+  namespace: streaming-prod
+  labels:
+    app: fanout-consumer
+    app.kubernetes.io/part-of: streaming-platform
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app: fanout-consumer

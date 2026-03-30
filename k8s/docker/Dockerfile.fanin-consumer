@@ -1,0 +1,24 @@
+# fanInConsumer — Fan-In and Throttle
+FROM amazoncorretto:17-al2023-jdk AS builder
+WORKDIR /build
+COPY pom.xml .
+COPY common/pom.xml common/
+COPY job2-fanin/pom.xml fanin-consumer/
+RUN --mount=type=cache,target=/root/.m2 \
+    mvn dependency:go-offline -pl common,fanin-consumer -am -q
+COPY common/ common/
+COPY job2-fanin/ fanin-consumer/
+RUN --mount=type=cache,target=/root/.m2 \
+    mvn clean package -pl fanin-consumer -am -DskipTests -q
+
+FROM amazoncorretto:17-al2023-jre
+RUN groupadd --gid 1000 streaming && \
+    useradd --uid 1000 --gid 1000 --no-create-home --shell /bin/false streaming
+WORKDIR /app
+RUN mkdir -p /opt/spark/conf /opt/spark/logs
+COPY docker/log4j2.properties /opt/spark/conf/log4j2.properties
+COPY --from=builder /build/fanin-consumer/target/fanin-consumer-*.jar /app/fanin-consumer.jar
+RUN chown -R streaming:streaming /app /opt/spark
+USER streaming
+ENTRYPOINT ["java"]
+CMD ["-cp", "/app/fanin-consumer.jar", "com.platform.streaming.job2.FanInJob"]

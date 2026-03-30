@@ -1,0 +1,120 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: streaming-prod
+
+resources:
+  - ../../base
+
+# ── Azure Container Registry ──────────────────────────────────────────────────
+# Replace <ACR_NAME> with actual ACR instance name
+images:
+  - name: streaming-platform/fanout-consumer
+    newName: <ACR_NAME>.azurecr.io/streaming-platform/fanout-consumer
+    newTag: "1.0.0"
+  - name: streaming-platform/fanin-consumer
+    newName: <ACR_NAME>.azurecr.io/streaming-platform/fanin-consumer
+    newTag: "1.0.0"
+  - name: streaming-platform/deltawriter-consumer
+    newName: <ACR_NAME>.azurecr.io/streaming-platform/deltawriter-consumer
+    newTag: "1.0.0"
+  - name: streaming-platform/additional-consumer
+    newName: <ACR_NAME>.azurecr.io/streaming-platform/additional-consumer
+    newTag: "1.0.0"
+
+patches:
+  - target:
+      kind: ConfigMap
+      name: streaming-platform-config
+    patch: |-
+      apiVersion: v1
+      kind: ConfigMap
+      metadata:
+        name: streaming-platform-config
+      data:
+        CLUSTER_ID:           "prod-cluster-azure-1"
+        CLUSTER_CLOUD_TYPE:   "azure"
+        FANIN_KAFKA_TOPIC:    "fanin-prod-cluster-azure-1"
+        CHECKPOINT_BASE_PATH: "abfss://checkpoints@platformopsazure.dfs.core.windows.net"
+        THROTTLE_ENABLED:     "true"
+        CONSUMER_PURPOSE:     "segmentation"
+
+  # ── Azure Workload Identity on ServiceAccount ─────────────────────────────
+  # Replace <MANAGED_IDENTITY_CLIENT_ID> with actual client ID
+  - target:
+      kind: ServiceAccount
+      name: streaming-platform-sa
+    patch: |-
+      apiVersion: v1
+      kind: ServiceAccount
+      metadata:
+        name: streaming-platform-sa
+        annotations:
+          azure.workload.identity/client-id: <MANAGED_IDENTITY_CLIENT_ID>
+        labels:
+          azure.workload.identity/use: "true"
+
+  # ── Azure Workload Identity label + Vault role on all pods ───────────────
+  - target:
+      kind: StatefulSet
+      name: fanout-consumer
+    patch: |-
+      apiVersion: apps/v1
+      kind: StatefulSet
+      metadata:
+        name: fanout-consumer
+      spec:
+        template:
+          metadata:
+            annotations:
+              vault.hashicorp.com/role: "streaming-platform-azure-prod"
+            labels:
+              azure.workload.identity/use: "true"
+
+  - target:
+      kind: StatefulSet
+      name: fanin-consumer
+    patch: |-
+      apiVersion: apps/v1
+      kind: StatefulSet
+      metadata:
+        name: fanin-consumer
+      spec:
+        template:
+          metadata:
+            annotations:
+              vault.hashicorp.com/role: "streaming-platform-azure-prod"
+            labels:
+              azure.workload.identity/use: "true"
+
+  - target:
+      kind: StatefulSet
+      name: deltawriter-consumer
+    patch: |-
+      apiVersion: apps/v1
+      kind: StatefulSet
+      metadata:
+        name: deltawriter-consumer
+      spec:
+        template:
+          metadata:
+            annotations:
+              vault.hashicorp.com/role: "streaming-platform-azure-prod"
+            labels:
+              azure.workload.identity/use: "true"
+
+  - target:
+      kind: StatefulSet
+      name: additional-consumer
+    patch: |-
+      apiVersion: apps/v1
+      kind: StatefulSet
+      metadata:
+        name: additional-consumer
+      spec:
+        template:
+          metadata:
+            annotations:
+              vault.hashicorp.com/role: "streaming-platform-azure-prod"
+            labels:
+              azure.workload.identity/use: "true"

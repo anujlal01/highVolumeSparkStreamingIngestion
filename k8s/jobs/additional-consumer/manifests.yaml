@@ -1,0 +1,258 @@
+---
+# additionalConsumer — Generic Additional Consumer Pattern
+#
+# Reads from the same fan-in topic as deltaWriterConsumer.
+# Independent consumer group — completely separate Kafka offset tracking.
+# No throttle logic — receives pre-throttled data.
+# Pluggable processing via ConsumerEngine SPI (ServiceLoader).
+#
+# First use case: segmentation engine (separate design document).
+# Future use cases: data quality, real-time alerting, CDC publishing.
+# Each additional consumer type is a separate instance of this StatefulSet
+# with a different CONSUMER_PURPOSE env var and image.
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: additional-consumer
+  namespace: streaming-prod
+  labels:
+    app: additional-consumer
+    app.kubernetes.io/name: additional-consumer
+    app.kubernetes.io/part-of: streaming-platform
+    app.kubernetes.io/component: additional-consumer
+spec:
+  serviceName: additional-consumer-headless
+  replicas: 3
+  podManagementPolicy: Parallel
+  selector:
+    matchLabels:
+      app: additional-consumer
+  template:
+    metadata:
+      labels:
+        app: additional-consumer
+        app.kubernetes.io/name: additional-consumer
+        app.kubernetes.io/part-of: streaming-platform
+      annotations:
+        vault.hashicorp.com/agent-inject: "true"
+        vault.hashicorp.com/role: "streaming-platform"
+        vault.hashicorp.com/agent-inject-secret-platform-secrets: "secret/streaming-platform/kafka-credentials"
+        vault.hashicorp.com/agent-inject-template-platform-secrets: |
+          {{- with secret "secret/streaming-platform/kafka-credentials" -}}
+          export KAFKA_BOOTSTRAP_SERVERS="{{ .Data.data.bootstrap_servers }}"
+          {{- end }}
+          {{- with secret "secret/streaming-platform/prometheus-url" -}}
+          export PROMETHEUS_PUSHGATEWAY_URL="{{ .Data.data.url }}"
+          {{- end }}
+        vault.hashicorp.com/agent-inject-file-platform-secrets: "platform-secrets.env"
+        vault.hashicorp.com/agent-pre-populate-only: "false"
+        vault.hashicorp.com/agent-run-as-user: "1000"
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8080"
+    spec:
+      serviceAccountName: streaming-platform-sa
+      terminationGracePeriodSeconds: 60
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        fsGroup: 1000
+
+      initContainers:
+        - name: wait-for-secrets
+          image: busybox:1.36
+          command:
+            - sh
+            - -c
+            - |
+              until [ -f /vault/secrets/platform-secrets.env ]; do sleep 2; done
+          volumeMounts:
+            - name: vault-secrets
+              mountPath: /vault/secrets
+              readOnly: true
+
+      containers:
+        - name: additional-consumer
+          image: streaming-platform/additional-consumer:latest
+          imagePullPolicy: Always
+
+          command:
+            - /bin/bash
+            - -c
+            - |
+              source /vault/secrets/platform-secrets.env
+              POD_ORDINAL="${MY_POD_NAME##*-}"
+              export CLUSTER_ID="${CLUSTER_ID}-${POD_ORDINAL}"
+              export CHECKPOINT_BASE_PATH="${CHECKPOINT_BASE_PATH}/pod-${POD_ORDINAL}"
+              echo "{\"event\":\"additional_consumer_starting\",\"pod\":\"${MY_POD_NAME}\",\"ordinal\":\"${POD_ORDINAL}\",\"purpose\":\"${CONSUMER_PURPOSE}\"}"
+              exec java \
+                -Xms20g -Xmx28g \
+                -XX:+UseG1GC \
+                -XX:G1HeapRegionSize=32m \
+                -XX:MaxGCPauseMillis=200 \
+                -XX:+ExitOnOutOfMemoryError \
+                -XX:HeapDumpPath=/opt/spark/logs/heapdump.hprof \
+                -Dspark.master=local[*] \
+                -Dlog4j2.configurationFile=/opt/spark/conf/log4j2.properties \
+                -cp /app/additional-consumer.jar \
+                com.platform.streaming.job4.AdditionalConsumerJob
+
+          env:
+            - name: MY_POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: MY_POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: CLUSTER_ID
+              valueFrom:
+                configMapKeyRef:
+                  name: streaming-platform-config
+                  key: CLUSTER_ID
+            - name: CLUSTER_CLOUD_TYPE
+              valueFrom:
+                configMapKeyRef:
+                  name: streaming-platform-config
+                  key: CLUSTER_CLOUD_TYPE
+            - name: FANIN_KAFKA_TOPIC
+              valueFrom:
+                configMapKeyRef:
+                  name: streaming-platform-config
+                  key: FANIN_KAFKA_TOPIC
+            - name: TRIGGER_INTERVAL_SECONDS
+              valueFrom:
+                configMapKeyRef:
+                  name: streaming-platform-config
+                  key: TRIGGER_INTERVAL_SECONDS
+            - name: CHECKPOINT_BASE_PATH
+              valueFrom:
+                configMapKeyRef:
+                  name: streaming-platform-config
+                  key: CHECKPOINT_BASE_PATH
+            - name: CONSUMER_PURPOSE
+              valueFrom:
+                configMapKeyRef:
+                  name: streaming-platform-config
+                  key: CONSUMER_PURPOSE
+
+          resources:
+            requests:
+              cpu: "14"
+              memory: "30Gi"
+            limits:
+              cpu: "16"
+              memory: "32Gi"
+
+          livenessProbe:
+            exec:
+              command: ["/bin/sh", "-c", "pgrep -f AdditionalConsumerJob"]
+            initialDelaySeconds: 60
+            periodSeconds: 30
+            timeoutSeconds: 10
+            failureThreshold: 3
+
+          readinessProbe:
+            exec:
+              command: ["/bin/sh", "-c", "pgrep -f AdditionalConsumerJob"]
+            initialDelaySeconds: 45
+            periodSeconds: 15
+            timeoutSeconds: 5
+            failureThreshold: 2
+
+          volumeMounts:
+            - name: vault-secrets
+              mountPath: /vault/secrets
+              readOnly: true
+            - name: spark-logs
+              mountPath: /opt/spark/logs
+
+      volumes:
+        - name: vault-secrets
+          emptyDir:
+            medium: Memory
+        - name: spark-logs
+          emptyDir: {}
+
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector:
+                  matchLabels:
+                    app: additional-consumer
+                topologyKey: kubernetes.io/hostname
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: additional-consumer-headless
+  namespace: streaming-prod
+  labels:
+    app: additional-consumer
+    app.kubernetes.io/part-of: streaming-platform
+spec:
+  clusterIP: None
+  selector:
+    app: additional-consumer
+  ports:
+    - name: metrics
+      port: 8080
+      protocol: TCP
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: additional-consumer-hpa
+  namespace: streaming-prod
+  labels:
+    app: additional-consumer
+    app.kubernetes.io/part-of: streaming-platform
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: StatefulSet
+    name: additional-consumer
+  minReplicas: 2
+  maxReplicas: 48
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70
+    - type: Resource
+      resource:
+        name: memory
+        target:
+          type: Utilization
+          averageUtilization: 75
+  behavior:
+    scaleUp:
+      stabilizationWindowSeconds: 120
+      policies:
+        - type: Pods
+          value: 2
+          periodSeconds: 60
+    scaleDown:
+      stabilizationWindowSeconds: 300
+      policies:
+        - type: Pods
+          value: 1
+          periodSeconds: 120
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: additional-consumer-pdb
+  namespace: streaming-prod
+  labels:
+    app: additional-consumer
+    app.kubernetes.io/part-of: streaming-platform
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app: additional-consumer

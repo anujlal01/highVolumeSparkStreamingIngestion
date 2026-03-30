@@ -1,0 +1,55 @@
+---
+# ServiceAccount used by all streaming platform pods
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: streaming-platform-sa
+  namespace: streaming-prod   # Applied per-namespace via Kustomize overlay
+  labels:
+    app.kubernetes.io/part-of: streaming-platform
+  annotations:
+    # AWS: IAM Role annotation for IRSA (IAM Roles for Service Accounts)
+    # Replace with actual role ARN in AWS overlay
+    # eks.amazonaws.com/role-arn: arn:aws:iam::ACCOUNT_ID:role/streaming-platform-role
+    #
+    # Azure: Workload Identity annotation
+    # Replace with actual client ID in Azure overlay
+    # azure.workload.identity/client-id: <managed-identity-client-id>
+---
+# Role: allows pods to read their own config and secrets within the namespace
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: streaming-platform-role
+  namespace: streaming-prod
+  labels:
+    app.kubernetes.io/part-of: streaming-platform
+rules:
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["get", "list"]
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: [""]
+    resources: ["pods/log"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: streaming-platform-rolebinding
+  namespace: streaming-prod
+  labels:
+    app.kubernetes.io/part-of: streaming-platform
+subjects:
+  - kind: ServiceAccount
+    name: streaming-platform-sa
+    namespace: streaming-prod
+roleRef:
+  kind: Role
+  apiGroupr: rbac.authorization.k8s.io
+  name: streaming-platform-role

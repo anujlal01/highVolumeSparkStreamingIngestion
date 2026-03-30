@@ -1,0 +1,16 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+resources:
+  - namespaces.yaml
+  - rbac/rbac.yaml
+  - configmaps/platform-config.yaml
+  - secrets/vault-config.yaml
+  - ../jobs/fanout-consumer/manifests.yaml
+  - ../jobs/fanin-consumer/manifests.yaml
+  - ../jobs/deltawriter-consumer/manifests.yaml
+  - ../jobs/additional-consumer/manifests.yaml
+
+commonLabels:
+  app.kubernetes.io/part-of: streaming-platform
+  app.kubernetes.io/managed-by: kustomize

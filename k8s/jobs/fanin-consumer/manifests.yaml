@@ -1,0 +1,300 @@
+---
+# fanInConsumer — Fan-In and Throttle
+#
+# Reads from per-org Kafka topics (prod) or the shared fat topic (non-prod).
+# Applies per-sandbox throttle when both conditions are met (prod only):
+#   - Cluster utilization >= 75%
+#   - Sandbox rolling average > configured capacity (from Redis)
+# Writes permitted events to the fan-in Kafka topic.
+# Persists throttle state to Redis — survives pod restarts.
+#
+# Query restart support:
+#   When a new org is onboarded, the sandbox provisioning service calls the
+#   management API Service (port 9090) to trigger a query restart on all
+#   fanInConsumer pods. The query restarts in seconds — no cluster restart needed.
+#   The Spark checkpoint preserves all Kafka offsets across the restart.
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: fanin-consumer
+  namespace: streaming-prod
+  labels:
+    app: fanin-consumer
+    app.kubernetes.io/name: fanin-consumer
+    app.kubernetes.io/part-of: streaming-platform
+    app.kubernetes.io/component: fanin
+spec:
+  serviceName: fanin-consumer-headless
+  replicas: 3
+  podManagementPolicy: Parallel
+  selector:
+    matchLabels:
+      app: fanin-consumer
+  template:
+    metadata:
+      labels:
+        app: fanin-consumer
+        app.kubernetes.io/name: fanin-consumer
+        app.kubernetes.io/part-of: streaming-platform
+      annotations:
+        vault.hashicorp.com/agent-inject: "true"
+        vault.hashicorp.com/role: "streaming-platform"
+        vault.hashicorp.com/agent-inject-secret-platform-secrets: "secret/streaming-platform/platform-master-token"
+        vault.hashicorp.com/agent-inject-template-platform-secrets: |
+          {{- with secret "secret/streaming-platform/redis-url" -}}
+          export REDIS_URL="{{ .Data.data.url }}"
+          {{- end }}
+          {{- with secret "secret/streaming-platform/kafka-credentials" -}}
+          export KAFKA_BOOTSTRAP_SERVERS="{{ .Data.data.bootstrap_servers }}"
+          {{- end }}
+          {{- with secret "secret/streaming-platform/prometheus-url" -}}
+          export PROMETHEUS_PUSHGATEWAY_URL="{{ .Data.data.url }}"
+          {{- end }}
+          {{- with secret "secret/streaming-platform/config-service-urls" -}}
+          export CONFIG_SERVICE_A_BASE_URL="{{ .Data.data.service_a_url }}"
+          export CONFIG_SERVICE_B_BASE_URL="{{ .Data.data.service_b_url }}"
+          {{- end }}
+        vault.hashicorp.com/agent-inject-file-platform-secrets: "platform-secrets.env"
+        vault.hashicorp.com/agent-pre-populate-only: "false"
+        vault.hashicorp.com/agent-run-as-user: "1000"
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8080"
+    spec:
+      serviceAccountName: streaming-platform-sa
+      # Longer grace period — allow current batch and Redis throttle state flush to complete
+      terminationGracePeriodSeconds: 90
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        fsGroup: 1000
+
+      initContainers:
+        - name: wait-for-secrets
+          image: busybox:1.36
+          command:
+            - sh
+            - -c
+            - |
+              until [ -f /vault/secrets/platform-secrets.env ]; do sleep 2; done
+          volumeMounts:
+            - name: vault-secrets
+              mountPath: /vault/secrets
+              readOnly: true
+
+      containers:
+        - name: fanin-consumer
+          image: streaming-platform/fanin-consumer:latest
+          imagePullPolicy: Always
+
+          command:
+            - /bin/bash
+            - -c
+            - |
+              source /vault/secrets/platform-secrets.env
+              POD_ORDINAL="${MY_POD_NAME##*-}"
+              export CLUSTER_ID="${CLUSTER_ID}-${POD_ORDINAL}"
+              export CHECKPOINT_BASE_PATH="${CHECKPOINT_BASE_PATH}/pod-${POD_ORDINAL}"
+              echo "{\"event\":\"fanin_consumer_starting\",\"pod\":\"${MY_POD_NAME}\",\"ordinal\":\"${POD_ORDINAL}\",\"cluster_id\":\"${CLUSTER_ID}\"}"
+              exec java \
+                -Xms20g -Xmx28g \
+                -XX:+UseG1GC \
+                -XX:G1HeapRegionSize=32m \
+                -XX:MaxGCPauseMillis=200 \
+                -XX:+ExitOnOutOfMemoryError \
+                -XX:HeapDumpPath=/opt/spark/logs/heapdump.hprof \
+                -Dspark.master=local[*] \
+                -Dlog4j2.configurationFile=/opt/spark/conf/log4j2.properties \
+                -cp /app/fanin-consumer.jar \
+                com.platform.streaming.job2.FanInJob
+
+          env:
+            - name: MY_POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: MY_POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: MY_NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+            - name: CLUSTER_ID
+              valueFrom:
+                configMapKeyRef:
+                  name: streaming-platform-config
+                  key: CLUSTER_ID
+            - name: CLUSTER_CLOUD_TYPE
+              valueFrom:
+                configMapKeyRef:
+                  name: streaming-platform-config
+                  key: CLUSTER_CLOUD_TYPE
+            - name: TRIGGER_INTERVAL_SECONDS
+              valueFrom:
+                configMapKeyRef:
+                  name: streaming-platform-config
+                  key: TRIGGER_INTERVAL_SECONDS
+            - name: DEFAULT_SANDBOX_CAPACITY_PER_SEC
+              valueFrom:
+                configMapKeyRef:
+                  name: streaming-platform-config
+                  key: DEFAULT_SANDBOX_CAPACITY_PER_SEC
+            - name: CHECKPOINT_BASE_PATH
+              valueFrom:
+                configMapKeyRef:
+                  name: streaming-platform-config
+                  key: CHECKPOINT_BASE_PATH
+            - name: THROTTLE_ENABLED
+              valueFrom:
+                configMapKeyRef:
+                  name: streaming-platform-config
+                  key: THROTTLE_ENABLED
+
+          resources:
+            requests:
+              cpu: "14"
+              memory: "30Gi"
+            limits:
+              cpu: "16"
+              memory: "32Gi"
+
+          livenessProbe:
+            exec:
+              command: ["/bin/sh", "-c", "pgrep -f FanInJob"]
+            initialDelaySeconds: 60
+            periodSeconds: 30
+            timeoutSeconds: 10
+            failureThreshold: 3
+
+          readinessProbe:
+            exec:
+              command: ["/bin/sh", "-c", "pgrep -f FanInJob"]
+            initialDelaySeconds: 45
+            periodSeconds: 15
+            timeoutSeconds: 5
+            failureThreshold: 2
+
+          volumeMounts:
+            - name: vault-secrets
+              mountPath: /vault/secrets
+              readOnly: true
+            - name: spark-logs
+              mountPath: /opt/spark/logs
+
+      volumes:
+        - name: vault-secrets
+          emptyDir:
+            medium: Memory
+        - name: spark-logs
+          emptyDir: {}
+
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector:
+                  matchLabels:
+                    app: fanin-consumer
+                topologyKey: kubernetes.io/hostname
+---
+# Headless Service — StatefulSet DNS
+apiVersion: v1
+kind: Service
+metadata:
+  name: fanin-consumer-headless
+  namespace: streaming-prod
+  labels:
+    app: fanin-consumer
+    app.kubernetes.io/part-of: streaming-platform
+spec:
+  clusterIP: None
+  selector:
+    app: fanin-consumer
+  ports:
+    - name: metrics
+      port: 8080
+      protocol: TCP
+---
+# Management API Service — used by sandbox provisioning service to trigger
+# Job 2 query restart when a new org is onboarded.
+# Internal ClusterIP only — not exposed outside the cluster.
+# POST /api/v1/query/restart → triggers graceful query restart on that pod.
+apiVersion: v1
+kind: Service
+metadata:
+  name: fanin-consumer-mgmt
+  namespace: streaming-prod
+  labels:
+    app: fanin-consumer
+    app.kubernetes.io/part-of: streaming-platform
+    app.kubernetes.io/component: management
+spec:
+  type: ClusterIP
+  selector:
+    app: fanin-consumer
+  ports:
+    - name: mgmt
+      port: 9090
+      targetPort: 9090
+      protocol: TCP
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: fanin-consumer-hpa
+  namespace: streaming-prod
+  labels:
+    app: fanin-consumer
+    app.kubernetes.io/part-of: streaming-platform
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: StatefulSet
+    name: fanin-consumer
+  minReplicas: 2
+  maxReplicas: 48
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70
+    - type: Resource
+      resource:
+        name: memory
+        target:
+          type: Utilization
+          averageUtilization: 75
+  behavior:
+    scaleUp:
+      stabilizationWindowSeconds: 120
+      policies:
+        - type: Pods
+          value: 2
+          periodSeconds: 60
+    scaleDown:
+      # Extra conservative — scale-down triggers Kafka partition rebalance.
+      # During rebalance, consumption pauses briefly. Redis throttle state
+      # ensures no data loss but the pause should be minimised.
+      stabilizationWindowSeconds: 600
+      policies:
+        - type: Pods
+          value: 1
+          periodSeconds: 180
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: fanin-consumer-pdb
+  namespace: streaming-prod
+  labels:
+    app: fanin-consumer
+    app.kubernetes.io/part-of: streaming-platform
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app: fanin-consumer

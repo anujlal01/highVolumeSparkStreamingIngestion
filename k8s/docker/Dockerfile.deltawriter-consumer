@@ -1,0 +1,24 @@
+# deltaWriterConsumer — Delta Writer
+FROM amazoncorretto:17-al2023-jdk AS builder
+WORKDIR /build
+COPY pom.xml .
+COPY common/pom.xml common/
+COPY job3-deltawriter/pom.xml deltawriter-consumer/
+RUN --mount=type=cache,target=/root/.m2 \
+    mvn dependency:go-offline -pl common,deltawriter-consumer -am -q
+COPY common/ common/
+COPY job3-deltawriter/ deltawriter-consumer/
+RUN --mount=type=cache,target=/root/.m2 \
+    mvn clean package -pl deltawriter-consumer -am -DskipTests -q
+
+FROM amazoncorretto:17-al2023-jre
+RUN groupadd --gid 1000 streaming && \
+    useradd --uid 1000 --gid 1000 --no-create-home --shell /bin/false streaming
+WORKDIR /app
+RUN mkdir -p /opt/spark/conf /opt/spark/logs
+COPY docker/log4j2.properties /opt/spark/conf/log4j2.properties
+COPY --from=builder /build/deltawriter-consumer/target/deltawriter-consumer-*.jar /app/deltawriter-consumer.jar
+RUN chown -R streaming:streaming /app /opt/spark
+USER streaming
+ENTRYPOINT ["java"]
+CMD ["-cp", "/app/deltawriter-consumer.jar", "com.platform.streaming.job3.DeltaWriterJob"]

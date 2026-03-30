@@ -1,0 +1,280 @@
+---
+# deltaWriterConsumer — Delta Writer
+#
+# Reads from the fan-in Kafka topic (pre-throttled events).
+# Independent consumer group from additionalConsumer — separate offset tracking.
+# Writes to each org's dedicated Databricks Delta Lakehouse account.
+# Credentials fetched from Credential Service using PLATFORM_MASTER_TOKEN.
+# Exception-aware 3-retry: permanent failures skip immediately, transient retry.
+# Critical alert after 3 consecutive batch failures for same org.
+#
+# terminationGracePeriodSeconds is 120 (longest of all consumers) because
+# Delta Lake writes must commit before the pod is killed to maintain
+# exactly-once guarantees. The Spark checkpoint ensures safe resume.
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: deltawriter-consumer
+  namespace: streaming-prod
+  labels:
+    app: deltawriter-consumer
+    app.kubernetes.io/name: deltawriter-consumer
+    app.kubernetes.io/part-of: streaming-platform
+    app.kubernetes.io/component: deltawriter
+spec:
+  serviceName: deltawriter-consumer-headless
+  replicas: 3
+  podManagementPolicy: Parallel
+  selector:
+    matchLabels:
+      app: deltawriter-consumer
+  template:
+    metadata:
+      labels:
+        app: deltawriter-consumer
+        app.kubernetes.io/name: deltawriter-consumer
+        app.kubernetes.io/part-of: streaming-platform
+      annotations:
+        vault.hashicorp.com/agent-inject: "true"
+        vault.hashicorp.com/role: "streaming-platform"
+        vault.hashicorp.com/agent-inject-secret-platform-secrets: "secret/streaming-platform/platform-master-token"
+        vault.hashicorp.com/agent-inject-template-platform-secrets: |
+          {{- with secret "secret/streaming-platform/platform-master-token" -}}
+          export PLATFORM_MASTER_TOKEN="{{ .Data.data.token }}"
+          {{- end }}
+          {{- with secret "secret/streaming-platform/redis-url" -}}
+          export REDIS_URL="{{ .Data.data.url }}"
+          {{- end }}
+          {{- with secret "secret/streaming-platform/kafka-credentials" -}}
+          export KAFKA_BOOTSTRAP_SERVERS="{{ .Data.data.bootstrap_servers }}"
+          {{- end }}
+          {{- with secret "secret/streaming-platform/prometheus-url" -}}
+          export PROMETHEUS_PUSHGATEWAY_URL="{{ .Data.data.url }}"
+          {{- end }}
+          {{- with secret "secret/streaming-platform/credential-service-url" -}}
+          export CREDENTIAL_SERVICE_BASE_URL="{{ .Data.data.url }}"
+          {{- end }}
+          {{- with secret "secret/streaming-platform/global-encryption-key" -}}
+          export PLATFORM_GLOBAL_ENCRYPTION_KEY="{{ .Data.data.key }}"
+          {{- end }}
+        vault.hashicorp.com/agent-inject-file-platform-secrets: "platform-secrets.env"
+        vault.hashicorp.com/agent-pre-populate-only: "false"
+        vault.hashicorp.com/agent-run-as-user: "1000"
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8080"
+    spec:
+      serviceAccountName: streaming-platform-sa
+      # Longest grace period — Delta writes must complete before pod terminates
+      terminationGracePeriodSeconds: 120
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        fsGroup: 1000
+
+      initContainers:
+        - name: wait-for-secrets
+          image: busybox:1.36
+          command:
+            - sh
+            - -c
+            - |
+              until [ -f /vault/secrets/platform-secrets.env ]; do sleep 2; done
+          volumeMounts:
+            - name: vault-secrets
+              mountPath: /vault/secrets
+              readOnly: true
+
+      containers:
+        - name: deltawriter-consumer
+          image: streaming-platform/deltawriter-consumer:latest
+          imagePullPolicy: Always
+
+          command:
+            - /bin/bash
+            - -c
+            - |
+              source /vault/secrets/platform-secrets.env
+              POD_ORDINAL="${MY_POD_NAME##*-}"
+              export CLUSTER_ID="${CLUSTER_ID}-${POD_ORDINAL}"
+              export CHECKPOINT_BASE_PATH="${CHECKPOINT_BASE_PATH}/pod-${POD_ORDINAL}"
+              echo "{\"event\":\"deltawriter_consumer_starting\",\"pod\":\"${MY_POD_NAME}\",\"ordinal\":\"${POD_ORDINAL}\",\"cluster_id\":\"${CLUSTER_ID}\"}"
+              exec java \
+                -Xms20g -Xmx28g \
+                -XX:+UseG1GC \
+                -XX:G1HeapRegionSize=32m \
+                -XX:MaxGCPauseMillis=200 \
+                -XX:+ExitOnOutOfMemoryError \
+                -XX:HeapDumpPath=/opt/spark/logs/heapdump.hprof \
+                -Dspark.master=local[*] \
+                -Dlog4j2.configurationFile=/opt/spark/conf/log4j2.properties \
+                -cp /app/deltawriter-consumer.jar \
+                com.platform.streaming.job3.DeltaWriterJob
+
+          env:
+            - name: MY_POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: MY_POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: MY_NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+            - name: CLUSTER_ID
+              valueFrom:
+                configMapKeyRef:
+                  name: streaming-platform-config
+                  key: CLUSTER_ID
+            - name: CLUSTER_CLOUD_TYPE
+              valueFrom:
+                configMapKeyRef:
+                  name: streaming-platform-config
+                  key: CLUSTER_CLOUD_TYPE
+            - name: FANIN_KAFKA_TOPIC
+              valueFrom:
+                configMapKeyRef:
+                  name: streaming-platform-config
+                  key: FANIN_KAFKA_TOPIC
+            - name: TRIGGER_INTERVAL_SECONDS
+              valueFrom:
+                configMapKeyRef:
+                  name: streaming-platform-config
+                  key: TRIGGER_INTERVAL_SECONDS
+            - name: DEFAULT_SANDBOX_CAPACITY_PER_SEC
+              valueFrom:
+                configMapKeyRef:
+                  name: streaming-platform-config
+                  key: DEFAULT_SANDBOX_CAPACITY_PER_SEC
+            - name: CHECKPOINT_BASE_PATH
+              valueFrom:
+                configMapKeyRef:
+                  name: streaming-platform-config
+                  key: CHECKPOINT_BASE_PATH
+
+          resources:
+            requests:
+              cpu: "14"
+              memory: "30Gi"
+            limits:
+              cpu: "16"
+              memory: "32Gi"
+
+          # Delta writer takes longer to initialize — must fetch all org credentials
+          livenessProbe:
+            exec:
+              command: ["/bin/sh", "-c", "pgrep -f DeltaWriterJob"]
+            initialDelaySeconds: 90
+            periodSeconds: 30
+            timeoutSeconds: 10
+            failureThreshold: 3
+
+          readinessProbe:
+            exec:
+              command: ["/bin/sh", "-c", "pgrep -f DeltaWriterJob"]
+            initialDelaySeconds: 60
+            periodSeconds: 15
+            timeoutSeconds: 5
+            failureThreshold: 2
+
+          volumeMounts:
+            - name: vault-secrets
+              mountPath: /vault/secrets
+              readOnly: true
+            - name: spark-logs
+              mountPath: /opt/spark/logs
+
+      volumes:
+        - name: vault-secrets
+          emptyDir:
+            medium: Memory
+        - name: spark-logs
+          emptyDir: {}
+
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector:
+                  matchLabels:
+                    app: deltawriter-consumer
+                topologyKey: kubernetes.io/hostname
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: deltawriter-consumer-headless
+  namespace: streaming-prod
+  labels:
+    app: deltawriter-consumer
+    app.kubernetes.io/part-of: streaming-platform
+spec:
+  clusterIP: None
+  selector:
+    app: deltawriter-consumer
+  ports:
+    - name: metrics
+      port: 8080
+      protocol: TCP
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: deltawriter-consumer-hpa
+  namespace: streaming-prod
+  labels:
+    app: deltawriter-consumer
+    app.kubernetes.io/part-of: streaming-platform
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: StatefulSet
+    name: deltawriter-consumer
+  minReplicas: 2
+  maxReplicas: 48
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70
+    - type: Resource
+      resource:
+        name: memory
+        target:
+          type: Utilization
+          averageUtilization: 75
+  behavior:
+    scaleUp:
+      stabilizationWindowSeconds: 120
+      policies:
+        - type: Pods
+          value: 2
+          periodSeconds: 60
+    scaleDown:
+      # Delta writer scale-down is extra conservative.
+      # A new pod after scale-down must re-fetch all org credentials at startup
+      # (30-60s for large org counts). The credential cache is per-pod in memory.
+      stabilizationWindowSeconds: 600
+      policies:
+        - type: Pods
+          value: 1
+          periodSeconds: 180
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: deltawriter-consumer-pdb
+  namespace: streaming-prod
+  labels:
+    app: deltawriter-consumer
+    app.kubernetes.io/part-of: streaming-platform
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app: deltawriter-consumer

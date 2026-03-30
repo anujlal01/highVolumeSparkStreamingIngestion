@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project version="4">
+  <component name="Encoding">
+    <file url="file://$PROJECT_DIR$/streaming-platform/common/src/main/java" charset="UTF-8" />
+    <file url="file://$PROJECT_DIR$/streaming-platform/common/src/main/resources" charset="UTF-8" />
+    <file url="file://$PROJECT_DIR$/streaming-platform/job1-fanout/src/main/java" charset="UTF-8" />
+    <file url="file://$PROJECT_DIR$/streaming-platform/job1-fanout/src/main/resources" charset="UTF-8" />
+    <file url="file://$PROJECT_DIR$/streaming-platform/job2-fanin/src/main/java" charset="UTF-8" />
+    <file url="file://$PROJECT_DIR$/streaming-platform/job2-fanin/src/main/resources" charset="UTF-8" />
+    <file url="file://$PROJECT_DIR$/streaming-platform/job3-deltawriter/src/main/java" charset="UTF-8" />
+    <file url="file://$PROJECT_DIR$/streaming-platform/job3-deltawriter/src/main/resources" charset="UTF-8" />
+    <file url="file://$PROJECT_DIR$/streaming-platform/job4-consumer/src/main/java" charset="UTF-8" />
+    <file url="file://$PROJECT_DIR$/streaming-platform/job4-consumer/src/main/resources" charset="UTF-8" />
+    <file url="file://$PROJECT_DIR$/streaming-platform/src/main/java" charset="UTF-8" />
+    <file url="file://$PROJECT_DIR$/streaming-platform/src/main/resources" charset="UTF-8" />
+  </component>
+</project>
